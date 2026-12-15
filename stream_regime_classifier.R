@@ -76,11 +76,13 @@ compute_doy_envelopes <- function(df_daily, smooth_window = 7) {
       n_years   = n(),
       min_flow  = min(Flow, na.rm = TRUE),
       p10_flow  = as.numeric(quantile(Flow, 0.10, na.rm = TRUE)),
+      p15_flow  = as.numeric(quantile(Flow, 0.15, na.rm = TRUE)),
       p20_flow  = as.numeric(quantile(Flow, 0.20, na.rm = TRUE)),
       p25_flow  = as.numeric(quantile(Flow, 0.25, na.rm = TRUE)),
       p30_flow  = as.numeric(quantile(Flow, 0.30, na.rm = TRUE)),
       p35_flow  = as.numeric(quantile(Flow, 0.35, na.rm = TRUE)),
       p40_flow  = as.numeric(quantile(Flow, 0.40, na.rm = TRUE)),
+      p45_flow  = as.numeric(quantile(Flow, 0.45, na.rm = TRUE)),
       p50_flow  = as.numeric(median(Flow, na.rm = TRUE)),
       p75_flow  = as.numeric(quantile(Flow, 0.75, na.rm = TRUE)),
       p80_flow  = as.numeric(quantile(Flow, 0.80, na.rm = TRUE)),
@@ -114,11 +116,13 @@ compute_doy_envelopes <- function(df_daily, smooth_window = 7) {
     mutate(
       min_s = smooth_fn(min_flow),
       p10_s = smooth_fn(p10_flow),
+      p15_s = smooth_fn(p15_flow),
       p20_s = smooth_fn(p20_flow),
       p25_s = smooth_fn(p25_flow),
       p30_s = smooth_fn(p30_flow),
       p35_s = smooth_fn(p35_flow),
       p40_s = smooth_fn(p40_flow),
+      p45_s = smooth_fn(p45_flow),
       p50_s = smooth_fn(p50_flow),
       p75_s = smooth_fn(p75_flow),
       p80_s = smooth_fn(p80_flow),
@@ -252,9 +256,15 @@ classify_stream_regime <- function(df_daily,
       dorm_p50 <- if (length(dorm_p50_flows) >= 15) median(dorm_p50_flows, na.rm = TRUE) else NA_real_
 
       peak_max <- max(doy_df$max_s, na.rm = TRUE)
+      peak_p50 <- max(doy_df$p50_s, na.rm = TRUE)
+      peak_floor <- if (is.finite(peak_max) && peak_max > 0) {
+        if (is.finite(peak_p50) && peak_p50 > 0) min(peak_max * 0.08, peak_p50 * 0.25) else peak_max * 0.08
+      } else {
+        NA_real_
+      }
 
-      # Hydrologic Demarcation Floor: max of dormant ceiling, 2.5x winter median, or 8% of peak max
-      demarc_candidates <- c(dorm_max, if (!is.na(dorm_p50)) dorm_p50 * 2.5 else NA_real_, if (is.finite(peak_max) && peak_max > 0) peak_max * 0.08 else NA_real_)
+      # Hydrologic Demarcation Floor: max of dormant ceiling, 2.5x winter median, or outlier-capped 8% of peak max
+      demarc_candidates <- c(dorm_max, if (!is.na(dorm_p50)) dorm_p50 * 2.5 else NA_real_, peak_floor)
       demarc_candidates <- demarc_candidates[!is.na(demarc_candidates) & is.finite(demarc_candidates)]
 
       if (length(demarc_candidates) > 0) {
@@ -266,6 +276,32 @@ classify_stream_regime <- function(df_daily,
         demarc_val <- if (length(winter_flows) > 0) round(as.numeric(quantile(winter_flows, 0.90, na.rm = TRUE)), 1) else 10.0
       }
     }
+  }
+
+  # Helper to compute true day-of-year percentile curve if a non-precomputed percentile is requested
+  compute_doy_pct_curve <- function(pct) {
+    pct_doy <- df_clean %>%
+      mutate(doy = yday(Date)) %>%
+      filter(doy <= 365) %>%
+      group_by(doy) %>%
+      summarise(val = as.numeric(quantile(Flow, pct, na.rm = TRUE)), .groups = "drop")
+    vec <- tibble(doy = 1:365) %>%
+      left_join(pct_doy, by = "doy") %>%
+      pull(val)
+    if (sum(!is.na(vec)) < 10) return(vec)
+    valid_idx <- which(!is.na(vec))
+    x_interp <- approx(valid_idx, vec[valid_idx], xout = 1:365, rule = 2)$y
+    s <- if (smooth_window > 1) {
+      tmp <- as.numeric(stats::filter(x_interp, rep(1 / smooth_window, smooth_window), circular = TRUE))
+      tmp[is.na(tmp)] <- x_interp[is.na(tmp)]
+      tmp
+    } else {
+      x_interp
+    }
+    if (is_seasonal) {
+      s[doy_df$n_years == 0 & (doy_df$doy <= 90 | doy_df$doy >= 305)] <- NA_real_
+    }
+    s
   }
 
   # Peak Timing from median curve
@@ -282,19 +318,19 @@ classify_stream_regime <- function(df_daily,
     selected_pct <- high_flow_pct
     col_name <- sprintf("p%02d_s", round(selected_pct * 100))
     if (!col_name %in% names(doy_df)) {
-      raw_pct <- as.numeric(quantile(df_clean$Flow, selected_pct, na.rm = TRUE))
-      doy_df[[col_name]] <- smooth_circular(rep(raw_pct, 365), smooth_window)
+      doy_df[[col_name]] <- compute_doy_pct_curve(selected_pct)
     }
   } else if (!is.null(matched_bm) && isTRUE(all.equal(demarc_val, matched_bm$demarc, tolerance = 0.1))) {
     selected_pct <- matched_bm$pct
   } else {
     # Peak-anchored optimization: Find the candidate percentile whose runoff envelope
-    # encloses the annual peak discharge and best aligns with standard seasonal duration (~45-75 days)
+    # encloses the annual peak discharge and sustains >= min_high_flow_days (~45-75 days)
     best_score <- Inf
 
     for (pct in candidate_pcts) {
       pct_name <- sprintf("p%02d_s", round(pct * 100))
       vals <- doy_df[[pct_name]]
+      if (is.null(vals)) next
       above <- !is.na(vals) & (vals >= demarc_val) & (doy_df$doy >= 60 & doy_df$doy <= 290)
 
       r <- rle(above)
@@ -312,8 +348,14 @@ classify_stream_regime <- function(df_daily,
           contains_peak <- (peak_doy >= (st - 15) && peak_doy <= (en + 15))
 
           if (contains_peak) {
-            # Target duration is ~50-70 days (1.5 to 2.3 months)
-            dur_penalty <- if (run_len < 35) (35 - run_len) * 3 else if (run_len > 80) (run_len - 80) * 1.5 else abs(run_len - 55)
+            # Continuous duration penalty: strongly prefer runs >= min_high_flow_days (45d), centered near 55d
+            dur_penalty <- if (run_len < min_high_flow_days) {
+              100 + (min_high_flow_days - run_len) * 3
+            } else if (run_len <= 80) {
+              abs(run_len - 55)
+            } else {
+              25 + (run_len - 80) * 1.5
+            }
             score <- dur_penalty
 
             if (score < best_score) {
@@ -333,6 +375,7 @@ classify_stream_regime <- function(df_daily,
       for (pct in candidate_pcts) {
         pct_name <- sprintf("p%02d_s", round(pct * 100))
         vals <- doy_df[[pct_name]]
+        if (is.null(vals)) next
         above <- !is.na(vals) & (vals >= demarc_val) & (doy_df$doy >= 60 & doy_df$doy <= 290)
         r <- rle(above)
         starts <- c(1, cumsum(r$lengths) + 1)[1:length(r$lengths)]
@@ -347,17 +390,19 @@ classify_stream_regime <- function(df_daily,
             best_contiguous_days <- run_len
             best_start_doy <- starts[max_run_idx]
             best_end_doy <- ends[max_run_idx]
-            break
+            if (run_len >= min_high_flow_days) break
           }
         }
+      }
+      if (best_contiguous_days == 0) {
+        selected_pct <- max(candidate_pcts)
       }
     }
   }
 
   high_flow_col <- sprintf("p%02d_s", round(selected_pct * 100))
   if (!high_flow_col %in% names(doy_df)) {
-    raw_pct <- as.numeric(quantile(df_clean$Flow, selected_pct, na.rm = TRUE))
-    doy_df[[high_flow_col]] <- smooth_circular(rep(raw_pct, 365), smooth_window)
+    doy_df[[high_flow_col]] <- compute_doy_pct_curve(selected_pct)
   }
   high_flow_curve <- doy_df[[high_flow_col]]
 

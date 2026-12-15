@@ -212,11 +212,13 @@ ui <- page_sidebar(
     # Conditional Custom Inputs
     conditionalPanel(
       condition = "input.site_select == 'CUSTOM_USGS'",
-      textInput("custom_usgs_id", "USGS Station ID (8-10 digits):", value = "09361500")
+      textInput("custom_usgs_id", "USGS Station ID (8-10 digits):", value = "09361500"),
+      actionButton("load_custom_usgs", "Load USGS Station", icon = icon("search"), class = "btn-sm btn-primary w-100 mt-1 mb-2")
     ),
     conditionalPanel(
       condition = "input.site_select == 'CUSTOM_CDSS'",
-      textInput("custom_cdss_abbrev", "CDSS Station Abbreviation:", value = "PLASPICO")
+      textInput("custom_cdss_abbrev", "CDSS Station Abbreviation:", value = "PLASPICO"),
+      actionButton("load_custom_cdss", "Load CDSS Station", icon = icon("search"), class = "btn-sm btn-primary w-100 mt-1 mb-2")
     ),
 
     tags$hr(),
@@ -271,10 +273,13 @@ ui <- page_sidebar(
       choices = c(
         "Auto / Benchmark Default (20% PLASPICO, 40% PLACHECO)" = "auto",
         "50th Percentile (Median Flow - Typical Runoff Peak)" = "0.50",
+        "45th Percentile" = "0.45",
         "40th Percentile (PLACHECO Standard - Regulated Delivery)" = "0.40",
-        "20th Percentile (PLASPICO Standard - Runoff Onset)" = "0.20",
+        "35th Percentile" = "0.35",
         "30th Percentile" = "0.30",
-        "25th Percentile" = "0.25"
+        "25th Percentile" = "0.25",
+        "20th Percentile (PLASPICO Standard - Runoff Onset)" = "0.20",
+        "15th Percentile" = "0.15"
       ),
       selected = "auto"
     ),
@@ -429,29 +434,88 @@ server <- function(input, output, session) {
 
   data_cache <- reactiveValues()
 
-  # Dynamic Live Search Filtering for Station Selection
+  # Active custom station state (supports both debounced typing and explicit Load button)
+  active_custom_usgs <- reactiveVal("09361500")
+  active_custom_cdss <- reactiveVal("PLASPICO")
+
+  custom_usgs_debounced <- reactive(trimws(input$custom_usgs_id %||% "")) %>% debounce(700)
+  custom_cdss_debounced <- reactive(toupper(trimws(input$custom_cdss_abbrev %||% ""))) %>% debounce(700)
+
+  observeEvent(custom_usgs_debounced(), {
+    val <- custom_usgs_debounced()
+    if (grepl("^[0-9]{7,15}$", val)) {
+      active_custom_usgs(val)
+    }
+  }, ignoreInit = TRUE)
+
+  observeEvent(input$load_custom_usgs, {
+    val <- trimws(input$custom_usgs_id %||% "")
+    if (nzchar(val)) {
+      active_custom_usgs(val)
+    }
+  })
+
+  observeEvent(custom_cdss_debounced(), {
+    val <- custom_cdss_debounced()
+    if (grepl("^[A-Za-z0-9]{4,15}$", val)) {
+      active_custom_cdss(val)
+    }
+  }, ignoreInit = TRUE)
+
+  observeEvent(input$load_custom_cdss, {
+    val <- toupper(trimws(input$custom_cdss_abbrev %||% ""))
+    if (nzchar(val)) {
+      active_custom_cdss(val)
+    }
+  })
+
+  # Dynamic Live Search Filtering for Station Selection (also supports direct unlisted ID lookup)
   observeEvent(input$station_search_box, {
     query <- trimws(input$station_search_box)
     if (nzchar(query)) {
-      matched_idx <- grep(query, names(DEFAULT_CHOICES), ignore.case = TRUE)
-      if (length(matched_idx) == 0) {
-        matched_idx <- grep(query, unname(DEFAULT_CHOICES), ignore.case = TRUE)
-      }
+      q_low <- tolower(query)
+      matched_idx <- which(
+        grepl(q_low, tolower(names(DEFAULT_CHOICES)), fixed = TRUE) |
+        grepl(q_low, tolower(unname(DEFAULT_CHOICES)), fixed = TRUE)
+      )
       if (length(matched_idx) > 0) {
         filtered_choices <- DEFAULT_CHOICES[matched_idx]
+        custom_opts <- DEFAULT_CHOICES[unname(DEFAULT_CHOICES) %in% c("CUSTOM_USGS", "CUSTOM_CDSS")]
+        filtered_choices <- c(filtered_choices, custom_opts[!unname(custom_opts) %in% unname(filtered_choices)])
         updateSelectizeInput(
           session,
           "site_select",
           choices = filtered_choices,
           selected = unname(filtered_choices)[1]
         )
+      } else if (grepl("^[0-9]{7,15}$", query)) {
+        updateTextInput(session, "custom_usgs_id", value = query)
+        active_custom_usgs(query)
+        updateSelectizeInput(
+          session,
+          "site_select",
+          choices = DEFAULT_CHOICES,
+          selected = "CUSTOM_USGS"
+        )
+      } else if (grepl("^[A-Za-z0-9]{5,12}$", query) && !grepl("^[0-9]+$", query)) {
+        up_q <- toupper(query)
+        updateTextInput(session, "custom_cdss_abbrev", value = up_q)
+        active_custom_cdss(up_q)
+        updateSelectizeInput(
+          session,
+          "site_select",
+          choices = DEFAULT_CHOICES,
+          selected = "CUSTOM_CDSS"
+        )
       }
     } else {
+      cur_sel <- isolate(input$site_select)
+      sel <- if (!is.null(cur_sel) && cur_sel %in% unname(DEFAULT_CHOICES)) cur_sel else "PLASPICO"
       updateSelectizeInput(
         session,
         "site_select",
         choices = DEFAULT_CHOICES,
-        selected = "PLASPICO"
+        selected = sel
       )
     }
   }, ignoreInit = TRUE)
@@ -473,6 +537,18 @@ server <- function(input, output, session) {
   diagnosis_result <- reactive({
     raw_site_input <- input$site_select
     site_key <- resolve_site_id(raw_site_input)
+    is_custom_usgs <- identical(site_key, "CUSTOM_USGS")
+    is_custom_cdss <- identical(site_key, "CUSTOM_CDSS")
+
+    target_site_id <- if (is_custom_usgs) {
+      active_custom_usgs()
+    } else if (is_custom_cdss) {
+      active_custom_cdss()
+    } else {
+      site_key
+    }
+    req(nzchar(target_site_id))
+
     dates <- selected_date_range()
     smooth_k <- input$smooth_window
     preset_name <- input$period_preset
@@ -480,9 +556,9 @@ server <- function(input, output, session) {
     # Benchmark-specific default tuning
     demarc_input <- if (input$demarc_mode == "manual") {
       input$manual_demarc_val
-    } else if (site_key == "PLASPICO" && preset_name == "bench_2017") {
+    } else if (target_site_id == "PLASPICO" && preset_name == "bench_2017") {
       110
-    } else if (site_key == "PLACHECO" && preset_name == "bench_2017") {
+    } else if (target_site_id == "PLACHECO" && preset_name == "bench_2017") {
       254
     } else {
       NULL
@@ -490,68 +566,72 @@ server <- function(input, output, session) {
 
     hf_pct_input <- if (input$hf_pct_mode != "auto") {
       as.numeric(input$hf_pct_mode)
-    } else if (site_key == "PLASPICO") {
+    } else if (target_site_id == "PLASPICO") {
       0.20
-    } else if (site_key == "PLACHECO") {
+    } else if (target_site_id == "PLACHECO") {
       0.40
     } else {
       NULL
     }
 
-    cache_key <- sprintf("%s_%s_%s", site_key, dates["start"], dates["end"])
+    cache_key <- sprintf("%s_%s_%s", target_site_id, dates["start"], dates["end"])
     raw_df <- data_cache[[cache_key]]
 
     if (is.null(raw_df)) {
+      site_id <- target_site_id
+      fallback_lbl <- unname(SITE_LABELS[target_site_id])
+      site_name <- if (length(fallback_lbl) > 0 && !is.na(fallback_lbl)) fallback_lbl else target_site_id
+
       # 1. Check local cache for instant retrieval
       if (!is.null(LOCAL_CACHE)) {
-        if (site_key == "PLASPICO" && !is.null(LOCAL_CACHE$plaspico)) {
+        if (target_site_id == "PLASPICO" && !is.null(LOCAL_CACHE$plaspico)) {
           raw_df <- LOCAL_CACHE$plaspico %>% filter(Date >= as.Date(dates["start"]) & Date <= as.Date(dates["end"]))
           site_id <- "06694920 / PLASPICO"
           site_name <- "South Platte River Above Spinney (USGS PLASPICO)"
-        } else if (site_key == "PLACHECO" && !is.null(LOCAL_CACHE$placheco)) {
+        } else if (target_site_id == "PLACHECO" && !is.null(LOCAL_CACHE$placheco)) {
           raw_df <- LOCAL_CACHE$placheco %>% filter(Date >= as.Date(dates["start"]) & Date <= as.Date(dates["end"]))
           site_id <- "06701500 / PLACHECO"
           site_name <- "South Platte River below Cheesman Reservoir, CO"
-        } else if (!is.null(LOCAL_CACHE$dwr_daily) && site_key %in% LOCAL_CACHE$dwr_daily$site_no) {
+        } else if (!is.null(LOCAL_CACHE$dwr_daily) && target_site_id %in% LOCAL_CACHE$dwr_daily$site_no) {
           raw_df <- LOCAL_CACHE$dwr_daily %>%
-            filter(site_no == site_key, Date >= as.Date(dates["start"]) & Date <= as.Date(dates["end"]))
-          meta_match <- if (!is.null(LOCAL_CACHE$dwr_meta)) LOCAL_CACHE$dwr_meta %>% filter(site_no == site_key) else tibble()
-          site_id <- site_key
-          site_name <- if (nrow(meta_match) > 0) meta_match$station_nm[1] else SITE_LABELS[site_key]
-        } else if (!is.null(LOCAL_CACHE$usgs_daily) && site_key %in% LOCAL_CACHE$usgs_daily$site_no) {
+            filter(site_no == target_site_id, Date >= as.Date(dates["start"]) & Date <= as.Date(dates["end"]))
+          meta_match <- if (!is.null(LOCAL_CACHE$dwr_meta)) LOCAL_CACHE$dwr_meta %>% filter(site_no == target_site_id) else tibble()
+          site_id <- target_site_id
+          if (nrow(meta_match) > 0 && !is.na(meta_match$station_nm[1])) site_name <- meta_match$station_nm[1]
+        } else if (!is.null(LOCAL_CACHE$usgs_daily) && target_site_id %in% LOCAL_CACHE$usgs_daily$site_no) {
           raw_df <- LOCAL_CACHE$usgs_daily %>%
-            filter(site_no == site_key, Date >= as.Date(dates["start"]) & Date <= as.Date(dates["end"]))
-          meta_match <- if (!is.null(LOCAL_CACHE$site_meta)) LOCAL_CACHE$site_meta %>% filter(site_no == site_key) else tibble()
-          site_id <- site_key
-          site_name <- if (nrow(meta_match) > 0) meta_match$station_nm[1] else SITE_LABELS[site_key]
+            filter(site_no == target_site_id, Date >= as.Date(dates["start"]) & Date <= as.Date(dates["end"]))
+          meta_match <- if (!is.null(LOCAL_CACHE$site_meta)) LOCAL_CACHE$site_meta %>% filter(site_no == target_site_id) else tibble()
+          site_id <- target_site_id
+          if (nrow(meta_match) > 0 && !is.na(meta_match$station_nm[1])) site_name <- meta_match$station_nm[1]
         }
       }
 
       # Automatic period fallback for modern stations (e.g. 06711040 from 2019, 09031600 from 2021)
       if ((is.null(raw_df) || nrow(raw_df) == 0) && !is.null(LOCAL_CACHE)) {
-        if (!is.null(LOCAL_CACHE$usgs_daily) && site_key %in% LOCAL_CACHE$usgs_daily$site_no) {
-          all_avail <- LOCAL_CACHE$usgs_daily %>% filter(site_no == site_key)
+        if (!is.null(LOCAL_CACHE$usgs_daily) && target_site_id %in% LOCAL_CACHE$usgs_daily$site_no) {
+          all_avail <- LOCAL_CACHE$usgs_daily %>% filter(site_no == target_site_id)
           if (nrow(all_avail) > 0) {
             raw_df <- all_avail
-            meta_match <- if (!is.null(LOCAL_CACHE$site_meta)) LOCAL_CACHE$site_meta %>% filter(site_no == site_key) else tibble()
-            site_id <- site_key
-            site_name <- if (nrow(meta_match) > 0) meta_match$station_nm[1] else SITE_LABELS[site_key]
+            meta_match <- if (!is.null(LOCAL_CACHE$site_meta)) LOCAL_CACHE$site_meta %>% filter(site_no == target_site_id) else tibble()
+            site_id <- target_site_id
+            if (nrow(meta_match) > 0 && !is.na(meta_match$station_nm[1])) site_name <- meta_match$station_nm[1]
             showNotification(
               sprintf("Note: Station %s has records from %s to %s. Utilizing all available records.",
-                      site_key, format(min(raw_df$Date), "%Y"), format(max(raw_df$Date), "%Y")),
+                      target_site_id, format(min(raw_df$Date), "%Y"), format(max(raw_df$Date), "%Y")),
               type = "warning", duration = 6
             )
           }
-        } else if (!is.null(LOCAL_CACHE$dwr_daily) && site_key %in% LOCAL_CACHE$dwr_daily$site_no) {
-          all_avail <- LOCAL_CACHE$dwr_daily %>% filter(site_no == site_key)
+        } else if (!is.null(LOCAL_CACHE$dwr_daily) && target_site_id %in% LOCAL_CACHE$dwr_daily$site_no) {
+          all_avail <- LOCAL_CACHE$dwr_daily %>% filter(site_no == target_site_id)
           if (nrow(all_avail) > 0) {
             raw_df <- all_avail
-            meta_match <- if (!is.null(LOCAL_CACHE$dwr_meta)) LOCAL_CACHE$dwr_meta %>% filter(site_no == site_key) else tibble()
-            site_id <- site_key
-            site_name <- if (nrow(meta_match) > 0) meta_match$station_nm[1] else SITE_LABELS[site_key]
+            meta_match <- if (!is.null(LOCAL_CACHE$dwr_meta)) LOCAL_CACHE$dwr_meta %>% filter(site_no == target_site_id) else tibble()
+            site_id <- target_site_id
+            if (nrow(meta_match) > 0 && !is.na(meta_match$station_nm[1])) site_name <- meta_match$station_nm[1]
             showNotification(
               sprintf("Note: Station %s has records from %s to %s. Utilizing all available records.",
-                      site_key, format(min(raw_df$Date), "%Y"), format(max(raw_df$Date), "%Y")),
+                      target_site_id, format(min(raw_df$Date), "%Y"), format(max(raw_df$Date), "%Y")),
               type = "warning", duration = 6
             )
           }
@@ -560,33 +640,51 @@ server <- function(input, output, session) {
 
       # 2. If not in cache, download on the fly
       if (is.null(raw_df) || nrow(raw_df) == 0) {
-        showNotification(sprintf("Downloading streamflow data for %s...", site_key), type = "message", duration = 3)
+        showNotification(sprintf("Downloading streamflow data for %s...", target_site_id), type = "message", duration = 3)
 
-        if (site_key == "PLASPICO") {
+        if (target_site_id == "PLASPICO") {
           raw_df <- fetch_cdss_daily("PLASPICO", start_date = dates["start"], end_date = dates["end"])
           site_id <- "06694920 / PLASPICO"
           site_name <- "South Platte River Above Spinney (USGS PLASPICO)"
-        } else if (site_key == "PLACHECO") {
+        } else if (target_site_id == "PLACHECO") {
           raw_df <- fetch_cdss_daily("PLACHECO", start_date = dates["start"], end_date = dates["end"])
           site_id <- "06701500 / PLACHECO"
           site_name <- "South Platte River below Cheesman Reservoir, CO"
-        } else if (site_key == "CUSTOM_CDSS" || (!grepl("^[0-9]", site_key) && site_key != "CUSTOM_USGS")) {
-          abbrev <- if (site_key == "CUSTOM_CDSS") trimws(toupper(input$custom_cdss_abbrev)) else site_key
-          raw_df <- fetch_cdss_daily(abbrev, start_date = dates["start"], end_date = dates["end"])
-          site_id <- abbrev
-          site_name <- sprintf("CDSS Station %s", abbrev)
+        } else if (is_custom_cdss || (!grepl("^[0-9]", target_site_id) && !is_custom_usgs)) {
+          raw_df <- fetch_cdss_daily(target_site_id, start_date = dates["start"], end_date = dates["end"])
+          if (nrow(raw_df) == 0) {
+            raw_df <- fetch_cdss_daily(target_site_id, start_date = "1950-01-01", end_date = as.character(Sys.Date()))
+            if (nrow(raw_df) > 0) {
+              showNotification(
+                sprintf("Note: Station %s has records from %s to %s. Utilizing all available records.",
+                        target_site_id, format(min(raw_df$Date), "%Y"), format(max(raw_df$Date), "%Y")),
+                type = "warning", duration = 6
+              )
+            }
+          }
+          site_id <- target_site_id
+          site_name <- sprintf("CDSS Station %s", target_site_id)
         } else {
-          target_usgs <- if (site_key == "CUSTOM_USGS") trimws(input$custom_usgs_id) else site_key
-          raw_df <- fetch_usgs_daily(target_usgs, start_date = dates["start"], end_date = dates["end"])
-          site_id <- target_usgs
-          meta <- tryCatch(readNWISsite(target_usgs), error = function(e) tibble())
-          site_name <- if (nrow(meta) > 0) meta$station_nm[1] else sprintf("USGS %s", target_usgs)
+          raw_df <- fetch_usgs_daily(target_site_id, start_date = dates["start"], end_date = dates["end"])
+          if (nrow(raw_df) == 0) {
+            raw_df <- fetch_usgs_daily(target_site_id, start_date = "1950-01-01", end_date = as.character(Sys.Date()))
+            if (nrow(raw_df) > 0) {
+              showNotification(
+                sprintf("Note: Station %s has records from %s to %s. Utilizing all available records.",
+                        target_site_id, format(min(raw_df$Date), "%Y"), format(max(raw_df$Date), "%Y")),
+                type = "warning", duration = 6
+              )
+            }
+          }
+          site_id <- target_site_id
+          meta <- tryCatch(readNWISsite(target_site_id), error = function(e) tibble())
+          site_name <- if (nrow(meta) > 0 && !is.na(meta$station_nm[1])) meta$station_nm[1] else sprintf("USGS %s", target_site_id)
         }
       }
 
       if (!is.null(raw_df) && nrow(raw_df) > 0) {
-        raw_df$site_id_resolved <- coalesce(site_id, site_key)
-        raw_df$site_name_resolved <- coalesce(site_name, site_key)
+        raw_df$site_id_resolved <- coalesce(site_id, target_site_id)
+        raw_df$site_name_resolved <- coalesce(site_name, target_site_id)
         data_cache[[cache_key]] <- raw_df
       }
     }
@@ -684,7 +782,15 @@ server <- function(input, output, session) {
     if (style == "envelopes") {
       plot_demarcation_hydrographs(diag$doy_df, ncol = 1)
     } else {
-      period_lbl <- if (input$period_preset == "bench_2017") "1997-2017" else if (input$period_preset == "modern_2024") "2000-2024" else "Baseline"
+      period_lbl <- if (input$period_preset == "bench_2017") {
+        "1997-2017"
+      } else if (input$period_preset == "modern_2024") {
+        "2000-2024"
+      } else if (input$period_preset == "modern_2026") {
+        "2000-2026"
+      } else {
+        sprintf("%s to %s", format(input$custom_dates[1], "%Y-%m-%d"), format(input$custom_dates[2], "%Y-%m-%d"))
+      }
       plot_seasonal_regime_hydrograph(diag, period_label = period_lbl)
     }
   }, res = 96)
