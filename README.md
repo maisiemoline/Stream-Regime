@@ -2,7 +2,8 @@
 
 An R-based hydrologic analysis toolkit developed for municipal water utilities and watershed scientists to diagnose, classify, and visualize streamflow regimes across **USGS** and **Colorado Division of Water Resources (DWR)** streamgage networks.
 
-🌐 **Live Interactive Web Report**: [https://maisiemoline.github.io/Stream-Regime/](https://maisiemoline.github.io/Stream-Regime/)
+🌐 **Live Interactive Web Report**: [https://maisiemoline.github.io/Stream-Regime/](https://maisiemoline.github.io/Stream-Regime/)  
+🎞️ **Project Presentation (Slides)**: [https://maisiemoline.github.io/Stream-Regime/presentation.html](https://maisiemoline.github.io/Stream-Regime/presentation.html)
 
 ---
 
@@ -25,6 +26,7 @@ The classification engine partitions streamflow into four hydrologic seasons:
 
 ```
 ├── index.html                 # Main live webpage (GitHub Pages) with full multi-basin analysis
+├── presentation.html          # Reveal.js Show & Tell presentation slides (GitHub Pages)
 ├── app.R                      # Interactive Shiny dashboard application
 ├── stream_regime_classifier.R # Multi-station classification & visualization engine
 ├── streamflow_daily_cache.rds # Pre-cached daily streamflow dataset for instant app launch
@@ -48,8 +50,9 @@ The classification engine partitions streamflow into four hydrologic seasons:
 ## 🚀 Quickstart Guide
 
 ### 1. View Directly in Any Browser
-Anyone can view the full interactive report immediately without installing R or any software:  
-👉 **[https://maisiemoline.github.io/Stream-Regime/](https://maisiemoline.github.io/Stream-Regime/)**
+Anyone can view the full interactive report and presentation slides immediately without installing R or any software:  
+👉 **Report:** **[https://maisiemoline.github.io/Stream-Regime/](https://maisiemoline.github.io/Stream-Regime/)**  
+🎞️ **Slides:** **[https://maisiemoline.github.io/Stream-Regime/presentation.html](https://maisiemoline.github.io/Stream-Regime/presentation.html)**
 
 ### 2. Launch the Shiny App from GitHub
 If someone has R/RStudio installed, they can launch the interactive Shiny app directly from your GitHub repo with a single command:
